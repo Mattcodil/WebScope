@@ -1,103 +1,120 @@
-"""SEO and security-header checks for WebScope."""
+"""بررسی SEO و هدرهای امنیتی."""
 from urllib.parse import urljoin, urlparse
-import requests
 
-from crawler import validate_public_url, USER_AGENT, REQUEST_TIMEOUT
+from crawler import site_key
+from security import REDIRECT_CODES, make_session, safe_get
+
+# مقدارهای جایگزینی که نسخه‌های قبلی در دیتابیس ذخیره می‌کردند
+_OLD_PLACEHOLDERS = {"عنوان ثبت نشده است", "توضیحاتی برای این صفحه ثبت نشده است."}
 
 
 def analyze_seo(page):
-    """Return actionable SEO checks for one crawled page."""
-    title = (page.get("title") or "").strip()
-    if title == "عنوان ثبت نشده است":
-        title = ""
-    description = (page.get("description") or "").strip()
-    if description == "توضیحاتی برای این صفحه ثبت نشده است.":
-        description = ""
-
-    h1_count = page.get("seo", {}).get("h1_count")
-    canonical = page.get("seo", {}).get("canonical")
-    robots = page.get("seo", {}).get("meta_robots")
-    word_count = int(page.get("word_count") or 0)
-
+    clean = lambda v: "" if (v or "").strip() in _OLD_PLACEHOLDERS else (v or "").strip()
+    title, description = clean(page.get("title")), clean(page.get("description"))
+    seo = page.get("seo") or {}
+    words = int(page.get("word_count") or 0)
     checks = []
-    def add(name, passed, details, severity="Warning"):
-        checks.append({"check": name, "passed": bool(passed), "severity": "OK" if passed else severity, "details": details})
 
-    title_present = page.get("seo", {}).get("title_present", bool(title))
-    add("Title", title_present, "عنوان صفحه موجود است." if title_present else "عنوان صفحه (title) وجود ندارد.", "Critical")
-    if title:
-        add("Title length", 30 <= len(title) <= 60, f"طول عنوان: {len(title)} کاراکتر (بازه پیشنهادی ۳۰ تا ۶۰).")
-    add("Meta description", bool(description), "متا دیسکریپشن موجود است." if description else "متا دیسکریپشن وجود ندارد.", "Warning")
+    def add(name, passed, details, severity="متوسط"):
+        checks.append({"check": name, "passed": bool(passed),
+                       "severity": "—" if passed else severity, "details": details})
+
+    has_title = seo.get("title_present", bool(title))
+    add("عنوان صفحه", has_title, "تگ title وجود دارد." if has_title else "تگ title اضافه کنید.", "مهم")
+    if has_title:
+        add("طول عنوان", 30 <= len(title) <= 60, f"{len(title)} کاراکتر؛ پیشنهاد: ۳۰ تا ۶۰.", "جزئی")
+    add("توضیح متا", description, "توضیح متا وجود دارد." if description else "تگ meta description اضافه کنید.")
     if description:
-        add("Meta description length", 70 <= len(description) <= 160, f"طول توضیحات: {len(description)} کاراکتر (بازه پیشنهادی ۷۰ تا ۱۶۰).")
-    if h1_count is not None:
-        add("H1 heading", h1_count == 1, f"تعداد H1: {h1_count} (معمولاً یک H1 واضح توصیه می‌شود).")
-    add("Content length", word_count >= 300, f"متن استخراج‌شده: {word_count} کلمه؛ محتوای کم ممکن است نیاز به بررسی داشته باشد.")
-    if canonical is not None:
-        add("Canonical", bool(canonical), f"Canonical: {canonical or 'ثبت نشده'}.")
-    if robots:
-        noindex = "noindex" in robots.lower()
-        add("Meta robots", not noindex, f"مقدار meta robots: {robots}." if noindex else f"مقدار meta robots: {robots}.", "Critical")
+        add("طول توضیح متا", 70 <= len(description) <= 160,
+            f"{len(description)} کاراکتر؛ پیشنهاد: ۷۰ تا ۱۶۰.", "جزئی")
+    add("حجم محتوا", words >= 300, f"{words} کلمه متن.", "جزئی")
+    if "h1_count" in seo:
+        add("تیتر H1", seo["h1_count"] == 1, f"تعداد H1: {seo['h1_count']}؛ بهتر است دقیقاً یکی باشد.")
+    if "viewport" in seo:
+        add("سازگاری موبایل", seo["viewport"], "تگ viewport موجود است." if seo["viewport"] else "تگ viewport ندارد.", "مهم")
+    if "lang" in seo:
+        add("زبان صفحه", seo["lang"], f"lang={seo['lang']}" if seo["lang"] else "ویژگی lang روی تگ html نیست.", "جزئی")
+    if "canonical" in seo:
+        add("Canonical", seo["canonical"], seo["canonical"] or "تگ canonical ثبت نشده.", "جزئی")
+    if seo.get("images_count"):
+        missing = seo.get("images_missing_alt", 0)
+        add("متن جایگزین تصاویر", not missing, f"{missing} تصویر از {seo['images_count']} بدون alt.")
+    if seo.get("meta_robots"):
+        add("ایندکس‌شدن", "noindex" not in seo["meta_robots"].lower(),
+            f"meta robots: {seo['meta_robots']}", "مهم")
     return checks
 
 
-SECURITY_HEADERS = {
-    "strict-transport-security": ("HSTS", "برای الزام HTTPS در مرورگرها."),
-    "content-security-policy": ("CSP", "برای محدودکردن منابع و کاهش ریسک XSS."),
-    "x-content-type-options": ("X-Content-Type-Options", "معمولاً باید مقدار nosniff داشته باشد."),
-    "x-frame-options": ("X-Frame-Options", "برای کنترل بارگذاری سایت در iframe."),
-    "referrer-policy": ("Referrer-Policy", "برای کنترل اطلاعات Referrer."),
-    "permissions-policy": ("Permissions-Policy", "برای کنترل قابلیت‌های مرورگر."),
-}
+def seo_score(checks):
+    weights = {"مهم": 3, "متوسط": 2, "جزئی": 1, "—": 2}
+    total = sum(weights[c["severity"]] for c in checks)
+    return round(100 * sum(2 for c in checks if c["passed"]) / total) if total else 0
 
+
+def _max_age(value):
+    for part in value.lower().split(";"):
+        name, _, number = part.strip().partition("=")
+        if name == "max-age":
+            return int(number.strip('"')) if number.strip('"').isdigit() else 0
+    return 0
+
+
+SECURITY_HEADERS = [
+    ("strict-transport-security", "HSTS", lambda v, h: _max_age(v) >= 15552000,
+     "max-age=31536000; includeSubDomains"),
+    ("content-security-policy", "CSP",
+     lambda v, h: "unsafe-eval" not in v and ("default-src" in v or "script-src" in v),
+     "default-src 'self'"),
+    ("x-content-type-options", "X-Content-Type-Options", lambda v, h: v.lower() == "nosniff", "nosniff"),
+    ("x-frame-options", "X-Frame-Options",
+     lambda v, h: v.upper() in ("DENY", "SAMEORIGIN") or "frame-ancestors" in h.get("content-security-policy", ""),
+     "DENY یا SAMEORIGIN"),
+    ("referrer-policy", "Referrer-Policy", lambda v, h: "unsafe-url" not in v.lower(),
+     "strict-origin-when-cross-origin"),
+    ("permissions-policy", "Permissions-Policy", lambda v, h: True, "camera=(), microphone=(), geolocation=()"),
+]
+
+
+def evaluate_headers(headers, https):
+    results = []
+    for key, label, is_good, advice in SECURITY_HEADERS:
+        value = headers.get(key, "").strip()
+        if key == "strict-transport-security" and not https:
+            state = "missing"
+        elif value:
+            state = "good" if is_good(value, headers) else "weak"
+        elif key == "x-frame-options" and "frame-ancestors" in headers.get("content-security-policy", ""):
+            state, value = "good", "از طریق CSP frame-ancestors"
+        else:
+            state = "missing"
+        results.append({"header": label, "state": state, "value": value[:500] or "—", "advice": advice})
+    return results
 
 
 def check_security_headers(url, max_redirects=5):
-    """Fetch headers safely, validating every redirect destination."""
-    session = requests.Session()
-    current_url = url
-    original_host = (urlparse(url).hostname or "").lower()
+    session = make_session()
+    current = url
     try:
-        for redirect_count in range(max_redirects + 1):
-            validate_public_url(current_url)
-            response = session.get(
-                current_url, timeout=REQUEST_TIMEOUT, allow_redirects=False,
-                stream=True, headers={"User-Agent": USER_AGENT},
-            )
-            try:
-                if response.status_code in (301, 302, 303, 307, 308):
+        for _ in range(max_redirects + 1):
+            with safe_get(session, current) as response:
+                if response.status_code in REDIRECT_CODES:
                     location = response.headers.get("Location")
                     if not location:
                         raise ValueError("تغییر مسیر فاقد هدر Location است.")
-                    if redirect_count >= max_redirects:
-                        raise ValueError("تعداد تغییر مسیرها بیش از حد مجاز است.")
-                    destination = urljoin(current_url, location)
-                    validate_public_url(destination)
-                    if (urlparse(destination).hostname or "").lower() != original_host:
-                        raise ValueError("تغییر مسیر به hostname دیگری مسدود شد.")
-                    current_url = destination
+                    destination = urljoin(current, location)
+                    if site_key(destination) != site_key(url):
+                        raise ValueError("تغییر مسیر به دامنه دیگری مسدود شد.")
+                    current = destination
                     continue
-
-                headers = {k.lower(): v.strip() for k, v in response.headers.items()}
-                results = []
-                for key, (label, explanation) in SECURITY_HEADERS.items():
-                    value = headers.get(key)
-                    results.append({
-                        "header": label,
-                        "present": bool(value),
-                        "value": value or "—",
-                        "details": explanation,
-                    })
+                headers = {k.lower(): v for k, v in response.headers.items()}
+                https = urlparse(current).scheme == "https"
+                results = evaluate_headers(headers, https)
+                points = sum({"good": 1, "weak": 0.5, "missing": 0}[r["state"]] for r in results)
                 return {
-                    "url": url,
-                    "final_url": current_url,
-                    "status_code": response.status_code,
-                    "headers": results,
-                    "server": headers.get("server", "—"),
-                    "powered_by": headers.get("x-powered-by", "—"),
+                    "final_url": current, "status_code": response.status_code, "https": https,
+                    "headers": results, "score": round(100 * points / len(results)),
+                    "server": headers.get("server", ""), "powered_by": headers.get("x-powered-by", ""),
                 }
-            finally:
-                response.close()
-        raise ValueError("بررسی هدرهای امنیتی انجام نشد.")
+        raise ValueError("تعداد تغییر مسیرها بیش از حد مجاز است.")
     finally:
         session.close()
