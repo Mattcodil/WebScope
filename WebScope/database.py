@@ -1,168 +1,140 @@
-from pathlib import Path
-import sqlite3
+"""ذخیره‌سازی SQLite."""
 import json
+import os
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-DATA_DIR.mkdir(exist_ok=True)
-DB_PATH = DATA_DIR / "webscope.db"
+DB_PATH = Path(os.environ.get("WEBSCOPE_DB") or Path(__file__).resolve().parent / "data" / "webscope.db")
 
 
-def get_connection():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+@contextmanager
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        with conn:  # commit / rollback
+            yield conn
+    finally:
+        conn.close()
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
 
 
 def init_db():
-    with get_connection() as conn:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS crawl_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            start_url TEXT NOT NULL,
-            started_at TEXT NOT NULL,
-            finished_at TEXT,
-            max_pages INTEGER NOT NULL,
-            max_depth INTEGER NOT NULL,
-            delay_seconds REAL NOT NULL,
-            pages_seen INTEGER NOT NULL DEFAULT 0,
-            pages_ok INTEGER NOT NULL DEFAULT 0,
+            start_url TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+            max_pages INTEGER NOT NULL, max_depth INTEGER NOT NULL, delay_seconds REAL NOT NULL,
+            pages_seen INTEGER NOT NULL DEFAULT 0, pages_ok INTEGER NOT NULL DEFAULT 0,
             pages_failed INTEGER NOT NULL DEFAULT 0
         );
-
         CREATE TABLE IF NOT EXISTS pages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER NOT NULL,
-            url TEXT NOT NULL,
-            depth INTEGER NOT NULL,
-            status_code INTEGER,
-            title TEXT,
-            description TEXT,
-            text_content TEXT,
-            html_bytes INTEGER,
-            word_count INTEGER NOT NULL DEFAULT 0,
-            fetched_at TEXT NOT NULL,
-            error TEXT,
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL,
+            url TEXT NOT NULL, depth INTEGER NOT NULL, status_code INTEGER,
+            title TEXT, description TEXT, text_content TEXT, html_bytes INTEGER,
+            word_count INTEGER NOT NULL DEFAULT 0, fetched_at TEXT NOT NULL, error TEXT,
             UNIQUE(run_id, url),
             FOREIGN KEY(run_id) REFERENCES crawl_runs(id) ON DELETE CASCADE
         );
-
         CREATE TABLE IF NOT EXISTS links (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER NOT NULL,
-            source_url TEXT NOT NULL,
-            target_url TEXT NOT NULL,
-            link_text TEXT,
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL,
+            source_url TEXT NOT NULL, target_url TEXT NOT NULL, link_text TEXT,
             is_internal INTEGER NOT NULL DEFAULT 1,
             FOREIGN KEY(run_id) REFERENCES crawl_runs(id) ON DELETE CASCADE
         );
-
         CREATE INDEX IF NOT EXISTS idx_pages_run_id ON pages(run_id);
         CREATE INDEX IF NOT EXISTS idx_links_run_id ON links(run_id);
         """)
-        # Safe schema migration for databases created by earlier WebScope versions.
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(crawl_runs)").fetchall()}
-        if "status" not in columns:
-            conn.execute("ALTER TABLE crawl_runs ADD COLUMN status TEXT")
-        if "error_message" not in columns:
-            conn.execute("ALTER TABLE crawl_runs ADD COLUMN error_message TEXT")
-        conn.commit()
+        # مهاجرت دیتابیس‌های نسخه‌های قبلی
+        for table, column in (("crawl_runs", "status"), ("crawl_runs", "error_message"),
+                              ("crawl_runs", "owner"), ("pages", "seo_json")):
+            if column not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
 
-def create_run(start_url, max_pages, max_depth, delay_seconds):
-    started_at = datetime.now(timezone.utc).isoformat()
-    with get_connection() as conn:
-        cur = conn.execute(
+def close_stale_runs():
+    """اجراهایی که با بسته‌شدن برنامه نیمه‌کاره مانده‌اند."""
+    with connect() as conn:
+        conn.execute(
+            """UPDATE crawl_runs SET finished_at=?, status='failed',
+               error_message='برنامه پیش از پایان اجرا متوقف شد.' WHERE finished_at IS NULL""",
+            (_now(),))
+
+
+def create_run(start_url, max_pages, max_depth, delay_seconds, owner=None):
+    with connect() as conn:
+        return conn.execute(
             """INSERT INTO crawl_runs
-               (start_url, started_at, max_pages, max_depth, delay_seconds)
-               VALUES (?, ?, ?, ?, ?)""",
-            (start_url, started_at, max_pages, max_depth, delay_seconds),
-        )
-        conn.commit()
-        return cur.lastrowid
+               (start_url, started_at, max_pages, max_depth, delay_seconds, owner)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (start_url, _now(), max_pages, max_depth, delay_seconds, owner)).lastrowid
 
 
 def save_page(run_id, page):
-    fetched_at = datetime.now(timezone.utc).isoformat()
-    with get_connection() as conn:
+    """صفحه و لینک‌هایش را در یک تراکنش ذخیره می‌کند."""
+    with connect() as conn:
         conn.execute(
-            """INSERT OR REPLACE INTO pages
-               (run_id, url, depth, status_code, title, description,
-                text_content, html_bytes, word_count, fetched_at, error)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                run_id, page["url"], page["depth"], page.get("status"),
-                page.get("title", ""), page.get("description", ""),
-                page.get("text", ""), page.get("bytes"),
-                page.get("word_count", 0), fetched_at, page.get("error"),
-            ),
-        )
-        conn.commit()
-
-
-def save_links(run_id, source_url, links):
-    with get_connection() as conn:
+            """INSERT OR REPLACE INTO pages (run_id, url, depth, status_code, title, description,
+               text_content, html_bytes, word_count, fetched_at, error, seo_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, page["url"], page["depth"], page.get("status"), page.get("title", ""),
+             page.get("description", ""), page.get("text", ""), page.get("bytes"),
+             page.get("word_count", 0), _now(), page.get("error"),
+             json.dumps(page.get("seo") or {}, ensure_ascii=False)))
         conn.executemany(
-            """INSERT INTO links
-               (run_id, source_url, target_url, link_text, is_internal)
-               VALUES (?, ?, ?, ?, ?)""",
-            [
-                (run_id, source_url, link["url"], link["text"],
-                 1 if link["internal"] else 0)
-                for link in links
-            ],
-        )
-        conn.commit()
+            "INSERT INTO links (run_id, source_url, target_url, link_text, is_internal) VALUES (?, ?, ?, ?, ?)",
+            [(run_id, page["url"], l["url"], l["text"], int(l["internal"])) for l in page.get("links") or []])
 
 
-def finish_run(run_id, pages_seen, pages_ok, pages_failed, status=None, error_message=None):
-    finished_at = datetime.now(timezone.utc).isoformat()
-    with get_connection() as conn:
+def finish_run(run_id, status, error_message=None):
+    """آمار را از صفحات واقعاً ذخیره‌شده محاسبه می‌کند."""
+    with connect() as conn:
         conn.execute(
-            """UPDATE crawl_runs
-               SET finished_at=?, pages_seen=?, pages_ok=?, pages_failed=?,
-                   status=COALESCE(?, status), error_message=?
+            """UPDATE crawl_runs SET finished_at=?, status=?, error_message=?,
+               pages_seen=(SELECT COUNT(*) FROM pages WHERE run_id=?),
+               pages_ok=(SELECT COUNT(*) FROM pages WHERE run_id=? AND error IS NULL),
+               pages_failed=(SELECT COUNT(*) FROM pages WHERE run_id=? AND error IS NOT NULL)
                WHERE id=?""",
-            (finished_at, pages_seen, pages_ok, pages_failed, status, error_message, run_id),
-        )
-        conn.commit()
+            (_now(), status, error_message, run_id, run_id, run_id, run_id))
 
 
-def get_runs():
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM crawl_runs ORDER BY id DESC"
-        ).fetchall()
-        return [dict(row) for row in rows]
+def get_runs(owner=None, limit=200):
+    where, args = ("WHERE owner=?", [owner]) if owner else ("", [])
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(
+            f"SELECT * FROM crawl_runs {where} ORDER BY id DESC LIMIT ?", args + [limit])]
+
+
+def delete_run(run_id, owner=None):
+    with connect() as conn:
+        if owner:
+            conn.execute("DELETE FROM crawl_runs WHERE id=? AND owner=?", (run_id, owner))
+        else:
+            conn.execute("DELETE FROM crawl_runs WHERE id=?", (run_id,))
 
 
 def get_pages(run_id):
-    with get_connection() as conn:
-        rows = conn.execute(
-            """SELECT url, depth, status_code, title, description,
-                      html_bytes, word_count, fetched_at, error
-               FROM pages WHERE run_id=? ORDER BY depth, url""",
-            (run_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute(
+            """SELECT url, depth, status_code AS status, title, description, text_content AS text,
+               html_bytes AS bytes, word_count, error, seo_json FROM pages WHERE run_id=? ORDER BY id""",
+            (run_id,))]
+    for row in rows:
+        row["seo"] = json.loads(row.pop("seo_json") or "{}")
+    return rows
 
 
 def get_links(run_id):
-    with get_connection() as conn:
-        rows = conn.execute(
-            """SELECT source_url, target_url, link_text, is_internal
-               FROM links WHERE run_id=? ORDER BY source_url, target_url""",
-            (run_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-
-def get_page_details(run_id, url):
-    with get_connection() as conn:
-        row = conn.execute(
-            """SELECT * FROM pages WHERE run_id=? AND url=? LIMIT 1""",
-            (run_id, url),
-        ).fetchone()
-        return dict(row) if row else None
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(
+            """SELECT source_url, target_url AS url, link_text AS text, is_internal AS internal
+               FROM links WHERE run_id=? ORDER BY id""", (run_id,))]

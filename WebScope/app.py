@@ -1,401 +1,355 @@
+import hmac
 import json
+import logging
+import os
+import threading
 import time
-from datetime import datetime
-from urllib.parse import urlparse
+import uuid
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
 
-from crawler import crawl_site
-from link_checker import check_link
-from site_analyzer import analyze_seo, check_security_headers
-from database import (
-    init_db, create_run, save_page, save_links, finish_run,
-    get_runs, get_pages, get_links, get_page_details,
-)
+import database as db
+import ui
+from crawler import crawl_site, normalize_url
+from link_checker import check_links
+from security import csv_safe, md_escape, validate_public_url
+from site_analyzer import analyze_seo, check_security_headers, seo_score
 
-st.set_page_config(
-    page_title="WebScope | Website Intelligence",
-    page_icon="🌐",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+st.set_page_config(page_title="WebScope | بررسی سایت", page_icon=":material/travel_explore:",
+                   layout="centered", initial_sidebar_state="collapsed")
+ui.inject_css()
 
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap');
-:root{--bg:#080d18;--panel:#111a2b;--panel2:#0d1524;--line:rgba(148,163,184,.15);--muted:#91a2bd;--text:#edf4ff;--mint:#5eead4;--blue:#60a5fa}
-html,body,[class*="css"],.stMarkdown,.stButton,button,input,textarea{font-family:'Vazirmatn',sans-serif}
-.stApp{background:radial-gradient(ellipse at 12% 0%,rgba(37,99,235,.13),transparent 34%),radial-gradient(ellipse at 92% 6%,rgba(20,184,166,.09),transparent 28%),var(--bg);color:var(--text)}
-.block-container{max-width:1550px;padding-top:1.3rem;padding-bottom:3rem}
-section[data-testid="stSidebar"]{background:#0b1322;border-right:1px solid var(--line)}
-section[data-testid="stSidebar"]>div{padding-top:1.6rem}
-[data-testid="stMetric"]{background:linear-gradient(145deg,rgba(19,30,49,.98),rgba(13,21,36,.98));border:1px solid var(--line);border-radius:15px;padding:15px 18px}
-[data-testid="stMetricLabel"]{color:var(--muted)!important}
-[data-testid="stMetricValue"]{color:var(--text)!important;font-weight:800}
-[data-testid="stDataFrame"]{border:1px solid var(--line);border-radius:13px;overflow:hidden}
-.stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:10px;font-weight:700;min-height:2.6rem}
-.stButton button[kind="primary"],.stFormSubmitButton button[kind="primary"]{background:linear-gradient(100deg,#14b8a6,#3b82f6);border:0;color:#06111d}
-.stTabs [data-baseweb="tab-list"]{gap:8px;border-bottom:1px solid var(--line)}
-.stTabs button[aria-selected="true"]{color:var(--mint)!important}
-.stTabs [data-baseweb="tab-highlight"]{background:var(--mint)!important}
-.ws-hero{border:1px solid rgba(96,165,250,.22);border-radius:22px;padding:26px 30px;background:linear-gradient(115deg,rgba(19,34,61,.98),rgba(12,27,45,.84));margin-bottom:22px}
-.ws-hero .eyebrow{color:var(--mint);letter-spacing:.12em;font-size:.72rem;font-weight:800}
-.ws-hero h1{font-size:2.15rem;margin:.25rem 0;color:#f2f7ff}
-.ws-hero p{color:#9eb0cb;margin:0}
-.ws-section{font-weight:800;font-size:1.12rem;margin:.35rem 0 .8rem}
-.ws-note{color:var(--muted);font-size:.88rem}
-div[data-testid="stExpander"]{border:1px solid var(--line);border-radius:12px}
-</style>
-""", unsafe_allow_html=True)
+STATUS = {"success": ("کامل", "good"), "partial": ("با چند خطا", "warn"),
+          "failed": ("ناموفق", "bad"), "running": ("در حال اجرا", "")}
+LINK_STATE = {"ok": "سالم", "broken": "خراب", "restricted": "محدودشده",
+              "unreachable": "در دسترس نیست", "redirect_error": "خطای تغییر مسیر"}
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
 
-init_db()
 
-def status_for_run(run):
-    status = run.get("status")
-    if status:
-        return status
+def setting(name):
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        return str(st.secrets.get(name, ""))
+    except FileNotFoundError:
+        return ""
+
+
+PUBLIC = setting("WEBSCOPE_PUBLIC").lower() in ("1", "true", "yes")
+PASSWORD = setting("WEBSCOPE_PASSWORD")
+
+
+def require_password():
+    if not PASSWORD or st.session_state.get("authed"):
+        return
+    with st.form("login"):
+        entered = st.text_input("رمز ورود", type="password")
+        if st.form_submit_button("ورود", type="primary"):
+            if hmac.compare_digest(entered.encode(), PASSWORD.encode()):
+                st.session_state["authed"] = True
+                st.rerun()
+            time.sleep(2)  # کند کردن حدس رمز
+            st.error("رمز درست نیست.")
+    st.stop()
+
+
+@st.cache_resource
+def startup():
+    db.init_db()
+    db.close_stale_runs()
+    # سقف کارهای سنگین همزمان روی کل سرور
+    return threading.BoundedSemaphore(3)
+
+
+require_password()
+SLOTS = startup()
+# در حالت عمومی هر بازدیدکننده فقط اجراهای خودش را می‌بیند.
+OWNER = st.session_state.setdefault("owner", uuid.uuid4().hex) if PUBLIC else None
+
+
+def local_time(value):
+    try:
+        return datetime.fromisoformat(value).astimezone(TEHRAN).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def run_status(run):
+    if run.get("status") in STATUS:
+        return run["status"]
     if not run.get("finished_at"):
         return "running"
-    if run.get("pages_failed", 0) and not run.get("pages_ok", 0):
+    if not run.get("pages_ok"):
         return "failed"
-    if run.get("pages_failed", 0):
-        return "partial"
-    return "success"
+    return "partial" if run.get("pages_failed") else "success"
 
-STATUS_FA = {
-    "success": "موفق",
-    "partial": "ناتمام / دارای خطا",
-    "failed": "ناموفق",
-    "running": "در حال اجرا",
-}
 
-runs = get_runs()
-runs_total = len(runs)
-runs_success = sum(status_for_run(r) == "success" for r in runs)
-pages_total = sum(int(r.get("pages_seen") or 0) for r in runs)
-errors_total = sum(int(r.get("pages_failed") or 0) for r in runs)
+def table(rows, **kwargs):
+    """ستون‌ها در نمایش از راست به چپ چیده می‌شوند."""
+    frame = pd.DataFrame(rows)
+    st.dataframe(frame, hide_index=True, width="stretch", column_order=list(frame.columns)[::-1], **kwargs)
 
-st.markdown("""
-<div class="ws-hero">
-  <div class="eyebrow">WEBSITE INTELLIGENCE WORKSPACE</div>
-  <h1>WebScope</h1>
-  <p>پایش سایت، بررسی صفحات و لینک‌ها، تحلیل SEO و گزارش وضعیت اجراها در یک فضای کاری یکپارچه.</p>
-</div>
-""", unsafe_allow_html=True)
 
-with st.sidebar:
-    st.markdown("### 🌐 WebScope")
-    st.caption("خزنده و تحلیل‌گر وب")
-    st.divider()
-    st.markdown("#### تنظیمات خزیدن")
-    max_pages = st.slider("حداکثر صفحات", 5, 100, 20, 5)
-    max_depth = st.slider("عمق خزیدن", 1, 5, 2, 1)
-    delay_seconds = st.select_slider(
-        "فاصله درخواست‌ها",
-        options=[1.0, 2.0, 3.0],
-        value=1.0,
-        format_func=lambda x: f"{x:g} ثانیه",
-    )
-    st.caption("خزنده فقط hostname شروع را بررسی می‌کند و robots.txt را رعایت می‌کند.")
-    st.divider()
-    st.markdown("#### شروع بررسی")
-    with st.form("crawl_form", clear_on_submit=False):
-        start_url = st.text_input("آدرس سایت", placeholder="https://example.com")
-        submitted = st.form_submit_button("🚀 شروع خزیدن", type="primary", use_container_width=True)
+def csv_button(label, rows, filename):
+    frame = pd.DataFrame([{k: csv_safe(v) for k, v in row.items()} for row in rows])
+    st.download_button(label, frame.to_csv(index=False).encode("utf-8-sig"), filename, "text/csv",
+                       icon=":material/download:", on_click="ignore")
 
-if submitted:
-    if not start_url.strip():
-        st.error("ابتدا آدرس سایت را وارد کن.")
-    else:
-        normalized_input = start_url.strip()
-        if "://" not in normalized_input:
-            normalized_input = "https://" + normalized_input
 
-        run_id = None
-        progress = st.progress(0)
-        status_area = st.empty()
-        started = time.perf_counter()
-        pages_saved = set()
-        run_error = None
-        result = None
+def run_crawl(url, max_pages, max_depth, delay):
+    url = url.strip()
+    if not url:
+        st.error("آدرس سایت را وارد کنید، مثلاً example.com")
+        return
+    normalized = normalize_url(url if "://" in url else "https://" + url)
+    try:
+        if not normalized:
+            raise ValueError("آدرس معتبر نیست.")
+        validate_public_url(normalized)
+    except ValueError as exc:
+        st.error(md_escape(exc))
+        return
+    if not SLOTS.acquire(blocking=False):
+        st.warning("سرور مشغول است. چند دقیقه دیگر دوباره امتحان کنید.")
+        return
 
-        try:
-            run_id = create_run(normalized_input, max_pages, max_depth, delay_seconds)
-
-            def on_progress(done, total, current_url):
-                progress.progress(min(done / max(total, 1), 1.0))
-                status_area.caption(f"در حال بررسی: {current_url} — {done} از حداکثر {total}")
-
-            def on_page(page):
-                # Persist pages as they arrive, so a later interruption won't lose all crawl results.
-                if page.get("url") and page["url"] not in pages_saved:
-                    save_page(run_id, page)
-                    pages_saved.add(page["url"])
-                page_links = page.get("links") or []
-                if page_links:
-                    save_links(run_id, page.get("requested_url") or page["url"], page_links)
-
-            result = crawl_site(
-                normalized_input,
-                max_pages=max_pages,
-                max_depth=max_depth,
-                delay_seconds=delay_seconds,
-                progress_callback=on_progress,
-                page_callback=on_page,
-            )
-
-            # Compatibility fallback for pages if callback was not called.
-            for page in result["pages"]:
-                if page.get("url") and page["url"] not in pages_saved:
-                    save_page(run_id, page)
-                    pages_saved.add(page["url"])
-
-            finish_run(
-                run_id,
-                result["pages_seen"],
-                result["pages_ok"],
-                result["pages_failed"],
-                status=("success" if result["pages_failed"] == 0 and result.get("crawl_completed") else
-                        "partial" if result["pages_ok"] else "failed"),
-                error_message=None,
-            )
-
-            result["run_id"] = run_id
-            result["elapsed_seconds"] = round(time.perf_counter() - started, 2)
-            st.session_state["last_crawl"] = result
-            st.session_state["last_run_id"] = run_id
-            progress.progress(1.0)
-            status_area.success("خزیدن به پایان رسید.")
-            if result.get("robots_warning"):
-                st.warning(result["robots_warning"])
-            if not result.get("crawl_completed"):
-                st.warning(f"خزیدن با صف باقی‌مانده متوقف شد. تعداد URL در صف: {result.get('queue_remaining', 0)}")
-        except Exception as exc:
-            run_error = str(exc)
-            st.error(f"خطا در اجرای خزنده: {run_error}")
-        finally:
-            if run_id is not None:
-                # Ensure every created run is finalized, even if the UI/crawler raises.
-                if result is None:
-                    finish_run(run_id, len(pages_saved), 0, 1, status="failed", error_message=run_error)
-                # In normal flow finish_run already set the result; this keeps the record recoverable.
-            st.rerun()
-
-last = st.session_state.get("last_crawl")
-
-# Top-level KPI row
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("کل اجراها", f"{runs_total:,}")
-k2.metric("اجراهای موفق", f"{runs_success:,}")
-k3.metric("صفحات ثبت‌شده", f"{pages_total:,}")
-k4.metric("خطاهای ثبت‌شده", f"{errors_total:,}")
-
-tab_dash, tab_crawl, tab_history, tab_tools = st.tabs(
-    ["نمای کلی", "نتایج خزیدن", "تاریخچه اجراها", "ابزارهای تحلیل"]
-)
-
-with tab_dash:
-    st.markdown('<div class="ws-section">نمای کلی فعالیت</div>', unsafe_allow_html=True)
-    if not runs:
-        st.info("هنوز اجرایی ذخیره نشده است. از پنل سمت راست اولین خزیدن را شروع کن.")
-    else:
-        df_runs = pd.DataFrame(runs)
-        df_runs["status_label"] = df_runs.apply(lambda r: STATUS_FA.get(status_for_run(r), status_for_run(r)), axis=1)
-        df_runs["started_at"] = pd.to_datetime(df_runs["started_at"], errors="coerce")
-        df_runs = df_runs.sort_values("started_at")
-        chart_col1, chart_col2 = st.columns(2)
-        with chart_col1:
-            st.markdown("**صفحات بررسی‌شده در هر اجرا**")
-            chart_pages = df_runs.set_index("id")[["pages_seen"]].rename(columns={"pages_seen":"صفحات"})
-            st.bar_chart(chart_pages, height=280)
-        with chart_col2:
-            st.markdown("**وضعیت اجراها**")
-            status_counts = df_runs["status_label"].value_counts()
-            st.bar_chart(status_counts, height=280)
-        st.markdown("**آخرین اجراها**")
-        recent = sorted(runs, key=lambda r: r["id"], reverse=True)[:5]
-        st.dataframe(pd.DataFrame([{
-            "شناسه": r["id"],
-            "سایت": r["start_url"],
-            "وضعیت": STATUS_FA.get(status_for_run(r), status_for_run(r)),
-            "صفحات": r["pages_seen"],
-            "موفق": r["pages_ok"],
-            "خطا": r["pages_failed"],
-            "شروع": r["started_at"],
-        } for r in recent]), use_container_width=True, hide_index=True)
-
-with tab_crawl:
-    if not last:
-        st.info("برای مشاهده نتایج، یک خزیدن جدید شروع کن.")
-    else:
-        st.markdown(f'<div class="ws-section">نتایج خزیدن — اجرای #{last["run_id"]}</div>', unsafe_allow_html=True)
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("صفحات بررسی‌شده", last["pages_seen"])
-        c2.metric("موفق", last["pages_ok"])
-        c3.metric("دارای خطا", last["pages_failed"])
-        c4.metric("زمان اجرا", f'{last.get("elapsed_seconds", 0):.2f} ثانیه')
-
-        pages_df = pd.DataFrame([{
-            "آدرس": p["url"], "عمق": p["depth"],
-            "وضعیت HTTP": p["status"] if p["status"] is not None else "—",
-            "عنوان": p["title"] or "—", "تعداد کلمات": p["word_count"],
-            "حجم (بایت)": p["bytes"], "خطا": p["error"] or "",
-        } for p in last["pages"]])
-        st.markdown("**صفحات**")
-        st.dataframe(pages_df, use_container_width=True, hide_index=True)
-        st.download_button("دانلود CSV صفحات", data=pages_df.to_csv(index=False).encode("utf-8-sig"),
-                          file_name=f"webscope_pages_run_{last['run_id']}.csv", mime="text/csv")
-
-        if last["links"]:
-            links_df = pd.DataFrame([{
-                "صفحه مبدأ": x["source_url"], "متن لینک": x["text"],
-                "آدرس مقصد": x["url"], "داخلی": x["internal"],
-            } for x in last["links"]])
-            st.markdown("**لینک‌های پیدا‌شده**")
-            st.dataframe(links_df, use_container_width=True, hide_index=True)
-
-        with st.expander("مشاهده لاگ فنی خزنده"):
-            st.code("\n".join(last.get("debug_log", [])) or "لاگی ثبت نشده است.", language="text")
-        with st.expander("متن استخراج‌شده از صفحات"):
-            for i, page in enumerate(last["pages"], start=1):
-                with st.expander(f"{i}. {page.get('title') or page['url']}"):
-                    st.write("**آدرس:**", page["url"])
-                    if page.get("error"):
-                        st.error(page["error"])
-                    else:
-                        st.text_area("متن صفحه", value=page.get("text", ""), height=180,
-                                    key=f"page_text_{last['run_id']}_{i}")
-
-with tab_history:
-    st.markdown('<div class="ws-section">تاریخچه اجرای خزنده</div>', unsafe_allow_html=True)
-    st.caption("وضعیت اجرا از روی پایان ثبت‌شده و نتایج واقعی تعیین می‌شود. اجراهای قدیمی بدون ستون وضعیت نیز سازگار نمایش داده می‌شوند.")
-    if not runs:
-        st.info("تاریخچه‌ای وجود ندارد.")
-    else:
-        history_rows = []
-        for r in runs:
-            history_rows.append({
-                "شناسه": r["id"],
-                "آدرس شروع": r["start_url"],
-                "وضعیت": STATUS_FA.get(status_for_run(r), status_for_run(r)),
-                "شروع": r["started_at"],
-                "پایان": r.get("finished_at") or "—",
-                "صفحات": r["pages_seen"],
-                "موفق": r["pages_ok"],
-                "خطا": r["pages_failed"],
-                "خطای اجرا": r.get("error_message") or "",
-            })
-        history_df = pd.DataFrame(history_rows)
-        st.dataframe(history_df, use_container_width=True, hide_index=True)
-        st.download_button("دانلود تاریخچه CSV", data=history_df.to_csv(index=False).encode("utf-8-sig"),
-                          file_name="webscope_history.csv", mime="text/csv")
-        selected_run = st.selectbox(
-            "جزئیات اجرای قبلی",
-            options=[r["id"] for r in runs],
-            format_func=lambda rid: f"اجرای #{rid} — {next(r['start_url'] for r in runs if r['id'] == rid)}",
+    run_id, finished = None, False
+    bar = st.progress(0.0, text="در حال آماده‌سازی…")
+    try:
+        run_id = db.create_run(normalized, max_pages, max_depth, delay, OWNER)
+        result = crawl_site(
+            normalized, max_pages=max_pages, max_depth=max_depth, delay_seconds=delay,
+            page_callback=lambda page: db.save_page(run_id, page),
+            progress_callback=lambda done, total, current: bar.progress(
+                min(done / total, 1.0), text=f"صفحه {done} از حداکثر {total}: {md_escape(current)}"),
         )
-        selected = next(r for r in runs if r["id"] == selected_run)
-        a, b, c = st.columns(3)
-        a.metric("وضعیت", STATUS_FA.get(status_for_run(selected), status_for_run(selected)))
-        b.metric("صفحات موفق", selected.get("pages_ok", 0))
-        c.metric("صفحات ناموفق", selected.get("pages_failed", 0))
-        previous_pages = get_pages(selected_run)
-        if previous_pages:
-            st.markdown("**صفحات این اجرا**")
-            st.dataframe(pd.DataFrame(previous_pages), use_container_width=True, hide_index=True)
-        previous_links = get_links(selected_run)
-        if previous_links:
-            with st.expander(f"لینک‌های ذخیره‌شده ({len(previous_links)})"):
-                st.dataframe(pd.DataFrame(previous_links), use_container_width=True, hide_index=True)
-        if selected.get("error_message"):
-            st.error(selected["error_message"])
-
-with tab_tools:
-    st.markdown('<div class="ws-section">ابزارهای تحلیل</div>', unsafe_allow_html=True)
-    if not last:
-        st.info("ابتدا یک خزیدن انجام بده تا ابزارهای تحلیل در دسترس باشند.")
-    else:
-        st.markdown("**بررسی لینک‌های خراب**")
-        unique_urls = list(dict.fromkeys(x["url"] for x in last["links"] if x.get("url")))
-        if unique_urls:
-            limit = st.slider("حداکثر لینک برای بررسی", 10, max(10, min(500, len(unique_urls))),
-                             min(100, max(10, len(unique_urls))), 10, key=f"limit_{last['run_id']}")
-            if st.button("🧪 بررسی لینک‌ها", key=f"check_{last['run_id']}"):
-                bar = st.progress(0)
-                results = []
-                for idx, link_url in enumerate(unique_urls[:limit], start=1):
-                    results.append(check_link(link_url))
-                    bar.progress(idx / len(unique_urls[:limit]))
-                st.session_state[f"link_results_{last['run_id']}"] = results
-            checked = st.session_state.get(f"link_results_{last['run_id']}", [])
-            if checked:
-                link_df = pd.DataFrame([{
-                    "وضعیت": {"ok":"سالم","broken":"خراب","unreachable":"غیرقابل دسترسی",
-                              "redirect_error":"خطای تغییر مسیر"}.get(x["state"], x["state"]),
-                    "HTTP": x["status_code"] or "—", "آدرس": x["url"],
-                    "آدرس نهایی": x["final_url"], "جزئیات": x["details"],
-                } for x in checked])
-                x1, x2, x3 = st.columns(3)
-                x1.metric("سالم", sum(x["state"] == "ok" for x in checked))
-                x2.metric("خراب", sum(x["state"] == "broken" for x in checked))
-                x3.metric("غیرقابل بررسی", sum(x["state"] in ("unreachable","redirect_error") for x in checked))
-                st.dataframe(link_df, use_container_width=True, hide_index=True)
-                st.download_button("دانلود گزارش لینک‌ها", data=link_df.to_csv(index=False).encode("utf-8-sig"),
-                                  file_name=f"webscope_links_{last['run_id']}.csv", mime="text/csv")
+        if not result["pages_ok"]:
+            status = "failed"
         else:
-            st.caption("لینکی برای بررسی وجود ندارد.")
+            status = "partial" if result["pages_failed"] else "success"
+        message = " ".join(result["warnings"]) or None
+        db.finish_run(run_id, status, message)
+        finished = True
+        st.session_state.update(run_id=run_id, log=(run_id, result["debug_log"]),
+                                remaining=(run_id, result["queue_remaining"]))
+    except Exception:
+        logging.exception("crawl failed")
+        st.error("خزیدن به خطای غیرمنتظره خورد. صفحه‌های دریافت‌شده در تاریخچه ذخیره شده‌اند.")
+    finally:
+        SLOTS.release()
+        if run_id is not None and not finished:
+            db.finish_run(run_id, "failed", "اجرا پیش از پایان متوقف شد.")
+        elif finished:
+            st.session_state["view"] = "گزارش"
+    if finished:
+        bar.empty()
 
-        st.divider()
-        st.markdown("**تحلیل SEO صفحات**")
-        seo_rows = []
-        for page in last["pages"]:
-            if not page.get("error"):
-                for check in analyze_seo(page):
-                    seo_rows.append({
-                        "صفحه": page.get("url", ""), "بررسی": check["check"],
-                        "نتیجه": "قبول" if check["passed"] else "نیازمند بررسی",
-                        "شدت": check["severity"], "توضیحات": check["details"],
-                    })
-        if seo_rows:
-            seo_df = pd.DataFrame(seo_rows)
-            s1, s2, s3 = st.columns(3)
-            s1.metric("بررسی‌ها", len(seo_rows))
-            s2.metric("قبول", sum(x["نتیجه"] == "قبول" for x in seo_rows))
-            s3.metric("نیازمند بررسی", sum(x["نتیجه"] != "قبول" for x in seo_rows))
-            st.dataframe(seo_df, use_container_width=True, hide_index=True)
-            st.download_button("دانلود گزارش SEO", data=seo_df.to_csv(index=False).encode("utf-8-sig"),
-                              file_name=f"webscope_seo_{last['run_id']}.csv", mime="text/csv")
+
+# ---------- پنل فرمان ----------
+with st.container(key="command"):
+    ui.hero()
+    with st.form("crawl_form", border=False):
+        with st.container(key="url"):
+            url_input = st.text_input("آدرس سایت", placeholder="example.com", max_chars=2000)
+        with st.expander("تنظیمات خزیدن"):
+            max_pages = st.slider("حداکثر صفحه", 5, 30 if PUBLIC else 100, 20, 5)
+            max_depth = st.slider("عمق (چند کلیک از صفحه شروع)", 1, 3 if PUBLIC else 5, 2)
+            delay = st.slider("فاصله بین درخواست‌ها (ثانیه)", 1.0, 5.0, 1.0, 0.5)
+        submitted = st.form_submit_button("بررسی سایت", type="primary", width="stretch")
+
+# همیشه یک جای ثابت؛ وگرنه زبانه‌های پایین در اجرای بعدی به حالت اول برمی‌گردند.
+with st.container():
+    if submitted:
+        run_crawl(url_input, max_pages, max_depth, delay)
+
+runs = db.get_runs(OWNER) if not PUBLIC or OWNER else []
+st.session_state.setdefault("view", "گزارش")
+view = st.segmented_control("بخش", ["تاریخچه", "گزارش"], key="view",
+                            label_visibility="collapsed") or "گزارش"
+
+
+# ---------- گزارش ----------
+def report(run):
+    run_id = run["id"]
+    pages, links = db.get_pages(run_id), db.get_links(run_id)
+    label, tone = STATUS[run_status(run)]
+    ui.run_header(run["start_url"], label, tone)
+    if run.get("error_message"):
+        st.warning(md_escape(run["error_message"]))
+    remaining = st.session_state.get("remaining")
+    if remaining and remaining[0] == run_id and remaining[1]:
+        st.caption(f"{remaining[1]} آدرس دیگر به‌خاطر سقف صفحه بررسی نشد.")
+
+    good_pages = [p for p in pages if not p["error"]]
+    checks = {p["url"]: analyze_seo(p) for p in good_pages}
+    score = round(sum(map(seo_score, checks.values())) / len(checks)) if checks else None
+    ui.stats([
+        ("صفحه سالم", len(good_pages), "good" if good_pages else ""),
+        ("صفحه با خطا", len(pages) - len(good_pages), "bad" if len(pages) > len(good_pages) else ""),
+        ("لینک یکتا", len({l["url"] for l in links}), ""),
+        ("امتیاز سئو از ۱۰۰", "—" if score is None else score,
+         "" if score is None else "good" if score >= 80 else "warn" if score >= 50 else "bad"),
+    ])
+    if not pages:
+        ui.empty("صفحه‌ای دریافت نشد", "پیام بالا دلیل را توضیح می‌دهد.")
+        return
+
+    summary, t_pages, t_links, t_seo, t_security = st.tabs(["نقشه سایت", "صفحه‌ها", "لینک‌ها", "سئو", "امنیت"])
+
+    with summary:
+        st.caption("هر خانه یک صفحه است. مربع سبز سالم و دایره قرمز خطادار است؛ برای باز کردن کلیک کنید.")
+        ui.depth_map(pages)
+        payload = {"run": {k: v for k, v in run.items() if k != "owner"}, "pages": pages, "links": links}
+        st.download_button("دانلود گزارش کامل (JSON)", json.dumps(payload, ensure_ascii=False, indent=2),
+                           f"webscope_run_{run_id}.json", "application/json",
+                           icon=":material/download:", on_click="ignore")
+        log = st.session_state.get("log")
+        if log and log[0] == run_id:
+            with st.expander("لاگ فنی"):
+                st.code("\n".join(log[1]), language="text")
+
+    with t_pages:
+        rows = [{"عنوان": p["title"] or "—", "آدرس": p["url"], "عمق": p["depth"], "HTTP": p["status"],
+                 "کلمات": p["word_count"], "حجم (KB)": round((p["bytes"] or 0) / 1024, 1),
+                 "خطا": p["error"] or ""} for p in pages]
+        table(rows, column_config={"آدرس": st.column_config.LinkColumn()})
+        csv_button("دانلود صفحه‌ها (CSV)", rows, f"webscope_pages_{run_id}.csv")
+        index = st.selectbox("متن استخراج‌شده", range(len(pages)), index=None, placeholder="یک صفحه را انتخاب کنید",
+                             format_func=lambda i: pages[i]["title"] or pages[i]["url"], key=f"text_{run_id}")
+        if index is not None:
+            st.text_area("متن صفحه", pages[index]["text"] or pages[index]["error"] or "", height=220,
+                         disabled=True, key=f"body_{run_id}_{index}")
+
+    with t_links:
+        link_report(run_id, links)
+
+    with t_seo:
+        if not checks:
+            ui.empty("صفحه سالمی برای بررسی نیست", "خطاهای بخش صفحه‌ها را ببینید.")
         else:
-            st.info("صفحه‌ای برای تحلیل SEO در دسترس نیست.")
+            rows = [{"صفحه": url, "بررسی": c["check"], "نتیجه": "قبول" if c["passed"] else "اصلاح شود",
+                     "اهمیت": c["severity"], "توضیح": c["details"]}
+                    for url, items in checks.items() for c in items]
+            problems = [r for r in rows if r["نتیجه"] != "قبول"]
+            order = {"مهم": 0, "متوسط": 1, "جزئی": 2}
+            problems.sort(key=lambda r: order.get(r["اهمیت"], 3))
+            if problems:
+                grouped = {}
+                for row in problems:
+                    key = (row["بررسی"], row["اهمیت"])
+                    grouped[key] = grouped.get(key, 0) + 1
+                st.markdown("**چه چیزی را اصلاح کنید**، مهم‌ترها اول:")
+                table([{"مشکل": name, "اهمیت": level, "تعداد صفحه": count}
+                       for (name, level), count in grouped.items()])
+                with st.expander(f"جزئیات صفحه‌به‌صفحه ({len(problems)} مورد)"):
+                    table(problems, column_config={"صفحه": st.column_config.LinkColumn()})
+            else:
+                st.success("همه بررسی‌ها قبول شدند.")
+            csv_button("دانلود گزارش سئو (CSV)", rows, f"webscope_seo_{run_id}.csv")
 
-        st.divider()
-        st.markdown("**هدرهای امنیتی**")
-        security_key = f"security_{last['run_id']}"
-        if st.button("بررسی هدرهای امنیتی سایت", key=f"security_btn_{last['run_id']}"):
+    with t_security:
+        security_report(run)
+
+
+def link_report(run_id, links):
+    urls = list(dict.fromkeys(l["url"] for l in links))
+    if not urls:
+        ui.empty("لینکی پیدا نشد", "ممکن است سایت لینک‌ها را با JavaScript بسازد.")
+        return
+    cap = min(len(urls), 100 if PUBLIC else 500)
+    count = st.slider("چند لینک بررسی شود؟", 1, cap, min(cap, 100), key=f"limit_{run_id}") if cap > 1 else 1
+    key = f"links_{run_id}"
+    if st.button("بررسی لینک‌های خراب", type="primary", key=f"check_{run_id}", icon=":material/link_off:"):
+        if SLOTS.acquire(blocking=False):
             try:
-                st.session_state[security_key] = check_security_headers(last["start_url"])
-                st.session_state.pop(f"{security_key}_error", None)
-            except Exception as exc:
-                st.session_state[f"{security_key}_error"] = str(exc)
-        if st.session_state.get(f"{security_key}_error"):
-            st.error(st.session_state[f"{security_key}_error"])
-        security_result = st.session_state.get(security_key)
-        if security_result:
-            st.write(f"**HTTP:** {security_result['status_code']} | **URL نهایی:** {security_result['final_url']}")
-            sec_df = pd.DataFrame([{
-                "هدر": x["header"], "وضعیت": "موجود" if x["present"] else "مفقود",
-                "مقدار": x["value"], "کاربرد": x["details"],
-            } for x in security_result["headers"]])
-            st.dataframe(sec_df, use_container_width=True, hide_index=True)
-            st.download_button("دانلود گزارش هدرها", data=sec_df.to_csv(index=False).encode("utf-8-sig"),
-                              file_name=f"webscope_security_{last['run_id']}.csv", mime="text/csv")
+                bar = st.progress(0.0)
+                st.session_state[key] = check_links(
+                    urls[:count], lambda done, total: bar.progress(done / total, text=f"{done} از {total}"))
+                bar.empty()
+            finally:
+                SLOTS.release()
+        else:
+            st.warning("سرور مشغول است. چند دقیقه دیگر دوباره امتحان کنید.")
+    checked = st.session_state.get(key)
+    if checked:
+        broken = sum(x["state"] == "broken" for x in checked)
+        ok = sum(x["state"] == "ok" for x in checked)
+        ui.stats([("سالم", ok, "good"), ("خراب", broken, "bad" if broken else ""),
+                  ("نیازمند بررسی دستی", len(checked) - ok - broken, "warn" if len(checked) > ok + broken else "")])
+        source = {}
+        for link in links:
+            source.setdefault(link["url"], link["source_url"])
+        rows = [{"وضعیت": LINK_STATE[x["state"]], "آدرس": x["url"], "HTTP": x["status_code"],
+                 "پیدا شده در": source.get(x["url"], ""), "جزئیات": x["details"]}
+                for x in sorted(checked, key=lambda x: x["state"] == "ok")]
+        table(rows, column_config={"آدرس": st.column_config.LinkColumn()})
+        csv_button("دانلود گزارش لینک‌ها (CSV)", rows, f"webscope_links_{run_id}.csv")
+    with st.expander(f"همه لینک‌های پیداشده ({len(links)})"):
+        rows = [{"صفحه مبدأ": l["source_url"], "متن لینک": l["text"], "مقصد": l["url"],
+                 "نوع": "داخلی" if l["internal"] else "خارجی"} for l in links]
+        table(rows)
+        csv_button("دانلود لینک‌ها (CSV)", rows, f"webscope_all_links_{run_id}.csv")
 
-        st.divider()
-        st.markdown("**خروجی JSON**")
-        export_payload = {
-            "run_id": last["run_id"], "start_url": last["start_url"],
-            "pages": last["pages"], "links": last["links"], "errors": last["errors"],
-        }
-        st.download_button("دانلود JSON کامل", data=json.dumps(export_payload, ensure_ascii=False, indent=2),
-                          file_name=f"webscope_run_{last['run_id']}.json", mime="application/json")
+
+def security_report(run):
+    key = f"security_{run['id']}"
+    st.caption("این بررسی فقط هدرهای HTTP را می‌سنجد و جای تست نفوذ را نمی‌گیرد.")
+    if st.button("بررسی هدرهای امنیتی", type="primary", key=f"btn_{key}", icon=":material/shield:"):
+        try:
+            with st.spinner("در حال دریافت هدرها…"):
+                st.session_state[key] = check_security_headers(run["start_url"])
+        except Exception as exc:
+            st.session_state.pop(key, None)
+            st.error(md_escape(f"بررسی انجام نشد: {exc}"))
+    result = st.session_state.get(key)
+    if not result:
+        return
+    score = result["score"]
+    ui.stats([("امتیاز هدرها از ۱۰۰", score, "good" if score >= 80 else "warn" if score >= 50 else "bad"),
+              ("HTTPS", "دارد" if result["https"] else "ندارد", "good" if result["https"] else "bad"),
+              ("کد پاسخ", result["status_code"], "")])
+    ui.header_rows(result["headers"])
+    leaked = [x for x in (result["server"], result["powered_by"]) if x]
+    if leaked:
+        st.caption("سرور نام نرم‌افزار خود را اعلام می‌کند: " + md_escape("، ".join(leaked)))
+    csv_button("دانلود گزارش هدرها (CSV)", result["headers"], f"webscope_headers_{run['id']}.csv")
+
+
+# ---------- تاریخچه ----------
+def open_run(run_id):
+    st.session_state.update(run_id=run_id, view="گزارش")
+
+
+def remove_run(run_id):
+    db.delete_run(run_id, OWNER)
+    st.session_state.pop("run_id", None)
+
+
+def history():
+    if not runs:
+        ui.empty("هنوز سایتی بررسی نشده", "آدرس یک سایت را در کادر بالا وارد کنید.")
+        return
+    rows = [{"شماره": r["id"], "سایت": r["start_url"], "وضعیت": STATUS[run_status(r)][0],
+             "زمان (تهران)": local_time(r["started_at"]), "صفحه": r["pages_seen"], "خطا": r["pages_failed"]}
+            for r in runs]
+    table(rows)
+    by_id = {r["id"]: r for r in runs}
+    chosen = st.selectbox("انتخاب اجرا", list(by_id), format_func=lambda i: f"#{i}  {by_id[i]['start_url']}")
+    col_open, col_delete = st.columns(2)
+    col_open.button("باز کردن گزارش", type="primary", width="stretch", on_click=open_run, args=(chosen,))
+    with col_delete.popover("حذف اجرا", width="stretch", icon=":material/delete:"):
+        st.write(f"اجرای #{chosen} برای همیشه حذف می‌شود.")
+        st.button("بله، حذف شود", on_click=remove_run, args=(chosen,))
+    csv_button("دانلود تاریخچه (CSV)", rows, "webscope_history.csv")
+
+
+if view == "تاریخچه":
+    history()
+elif runs:
+    selected = st.session_state.get("run_id")
+    report(next((r for r in runs if r["id"] == selected), runs[0]))
+else:
+    ui.empty("هنوز سایتی بررسی نشده", "آدرس یک سایت را بالا وارد کنید و دکمه «بررسی سایت» را بزنید.")
