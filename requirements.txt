@@ -1,5 +1,0 @@
-streamlit>=1.50,<2
-requests>=2.32.4,<3
-urllib3>=2.6.3,<3
-beautifulsoup4>=4.12,<5
-pandas>=2.2,<4
