@@ -1,0 +1,27 @@
+[server]
+headless = true
+enableStaticServing = true
+enableXsrfProtection = true
+maxUploadSize = 1
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
+
+[theme]
+base = "light"
+primaryColor = "#2B45D4"
+backgroundColor = "#F3F5FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#121C3A"
+borderColor = "#DCE1EE"
+baseRadius = "0.6rem"
+font = "Vazirmatn, Tahoma, sans-serif"
+
+[[theme.fontFaces]]
+family = "Vazirmatn"
+url = "app/static/Vazirmatn.woff2"
+weight = "100 900"

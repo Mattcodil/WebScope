@@ -1,0 +1,3 @@
+# WebScope
+
+کد و راهنما در پوشه [WebScope](WebScope/README.md) است.
